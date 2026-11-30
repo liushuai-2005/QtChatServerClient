@@ -23,7 +23,7 @@
       <widget class="QLineEdit" name="input_LE">
        <property name="font">
         <font>
-         <family>AcadEref</family>
+         <family>Microsoft YaHei</family>
          <pointsize>18</pointsize>
         </font>
        </property>
@@ -33,7 +33,7 @@
       <widget class="QPushButton" name="send_PB">
        <property name="font">
         <font>
-         <family>AcadEref</family>
+         <family>Microsoft YaHei</family>
          <pointsize>18</pointsize>
         </font>
        </property>

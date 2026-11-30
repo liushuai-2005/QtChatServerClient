@@ -1,6 +1,7 @@
 #include "client.h"
 #include "index.h"
 #include "protocol.h"
+#include "secure.h"
 #include "ui_client.h"
 
 #include <QFile>
@@ -79,7 +80,7 @@ void Client::sendMsg(PDU* pdu)
              << "caData" << pdu->caData
              <<"caData + 32" << pdu->caData+32
              <<"caMsg" << pdu->caMsg;
-    free(pdu);
+    freePDU(pdu);
     pdu = NULL;
 }
 
@@ -182,6 +183,10 @@ void Client::handleMsg(PDU *pdu)
         m_prh->handleDownloadFileData(pdu);
         break;
     }
+    case ENUM_TYPE_UPLOAD_MD5_CHECK_RES:{
+        m_prh->handleUploadMd5Check();
+        break;
+    }
 
     default:
         break;
@@ -236,9 +241,9 @@ void Client::on_regist_PB_clicked()
     pdu->uiType = ENUM_TYPE_REGIST_REQ;
     //用户名存放复制在前32字节[0]~[31]
     memcpy(pdu->caData,strName.toStdString().c_str(),32);
-    //密码存放复制在后32字节[32]~[63]
-    //caData字符串数组名 也就是首元素地址
-    memcpy(pdu->caData+32,strPwd.toStdString().c_str(),32);
+    //密码不传明文：客户端先做 SHA256(32字节)，服务端再存随机盐+二次哈希
+    QByteArray pwdHash = Secure::clientPwdHash(strPwd);
+    memcpy(pdu->caData+32,pwdHash.constData(),32);
     //将账号和密码发给服务器
     m_socket.write((char*)pdu,pdu->uiTotalLen);
     //打印日志
@@ -248,22 +253,30 @@ void Client::on_regist_PB_clicked()
              << "caData" << pdu->caData
              <<"caData +32" << pdu->caData+32
              <<"caMsg" << pdu->caMsg;
-    free(pdu);
+    freePDU(pdu);
     pdu = NULL;
 }
 
 //
 void Client::recvMsg(){
     qDebug() << "recvMsg接受消息长度" <<m_socket.bytesAvailable();
-    QByteArray data = m_socket.readAll();
-    buffer.append(data);
+    buffer.append(m_socket.readAll());
+    // TCP 是字节流：必须按 uiTotalLen 判断是否收齐了一个完整 PDU，
+    // 否则半包时 caMsg 会被当成垃圾解析，导致长度错乱/崩溃（半包问题）
     while(buffer.size() >= int(sizeof (PDU))){
-        PDU* pdu = (PDU*)buffer.data();
-        if(buffer.size() < int(sizeof (PDU))){
-            break;
+        PDU* pdu = (PDU*)buffer.constData();
+        uint totalLen = pdu->uiTotalLen;
+        // 合法性校验：长度至少要装下头部，且不超过 16MB，防止畸形包把内存吃光
+        if(totalLen < sizeof (PDU) || totalLen > 16 * 1024 * 1024){
+            qDebug() << "非法 PDU 长度，丢弃缓冲区" << totalLen;
+            buffer.clear();
+            return;
+        }
+        if((uint)buffer.size() < totalLen){
+            break; // 还没收齐，等下一次 readyRead
         }
         handleMsg(pdu);
-        buffer.remove(0,pdu->uiTotalLen);
+        buffer.remove(0,totalLen);
     }
 }
 
@@ -283,7 +296,8 @@ void Client::on_login_PB_clicked()
     PDU* pdu = initPDU(0);
     pdu->uiType = ENUM_TYPE_LOGIN_REQ;
     memcpy(pdu->caData,strName.toStdString().c_str(),32);
-    memcpy(pdu->caData+32,strPwd.toStdString().c_str(),32);
+    QByteArray pwdHash = Secure::clientPwdHash(strPwd);
+    memcpy(pdu->caData+32,pwdHash.constData(),32);
     m_socket.write((char*)pdu,pdu->uiTotalLen);
     qDebug() << "send msg  uiTotalLen" << pdu->uiTotalLen
              << "uiMsgLen" << pdu->uiMsgLen
@@ -291,7 +305,7 @@ void Client::on_login_PB_clicked()
              << "caData" << pdu->caData
              <<"caData + 32" << pdu->caData+32
              <<"caMsg" << pdu->caMsg;
-    free(pdu);
+    freePDU(pdu);
     pdu = NULL;
 }
 

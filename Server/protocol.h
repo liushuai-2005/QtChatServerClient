@@ -55,6 +55,12 @@ enum ENUM_TYPE //枚举
 
     ENUM_TYPE_DOWNLOAD_FILE_DATA_REQ,
     ENUM_TYPE_DOWNLOAD_FILE_DATA_RES,
+
+    //秒传预检：客户端带文件 MD5 询问，服务端命中则直接完成
+    ENUM_TYPE_UPLOAD_MD5_CHECK_REQ,
+    ENUM_TYPE_UPLOAD_MD5_CHECK_RES,
+    //上传完成后记录哈希（无响应）：caData=文件名, caMsg=MD5
+    ENUM_TYPE_FILE_MD5_RECORD_REQ,
 };
 
 struct PDU
@@ -73,4 +79,5 @@ struct FileInfo{
 
 
 PDU* initPDU(uint uiMsgLen);
+void freePDU(PDU* pdu);   // 归还到内存池（替代直接 free）
 #endif // PROTOCOL_H

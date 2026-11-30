@@ -1,7 +1,19 @@
 #include "operatedb.h"
-#include<QSqlError>
-#include<QDebug>
+#include "secure.h"
+#include "dbpool.h"
+#include <QSqlError>
+#include <QDebug>
 #include <QSqlQuery>
+
+// 定长缓冲区转 QString：遇到 '\0' 或到达 max 即停止
+static QString fixedStr(const char *p, int max)
+{
+    if (!p) return QString();
+    int n = 0;
+    while (n < max && p[n] != '\0') ++n;
+    return QString::fromUtf8(p, n);
+}
+
 OperateDB &OperateDB::getInstance()
 {
     static OperateDB instance;
@@ -10,74 +22,82 @@ OperateDB &OperateDB::getInstance()
 
 void OperateDB::connect()
 {
-    m_db.setHostName("localhost");
-    m_db.setPort(3306);
-    m_db.setUserName("root");
-    m_db.setPassword("123456");
-    m_db.setDatabaseName("mydb2509");
-    if(m_db.open()){
-        qDebug() << "数据库连接成功";
-    }else{
-        qDebug() << "数据库连接失败" << m_db.lastError().text();
-    }
+    // 生产环境应把账号密码移到配置文件/环境变量，不要硬编码。
+    // 初始化连接池参数；真正连接在每个线程首次取连接时按需建立。
+    DbPool::instance().init("localhost", 3306, "root", "123456", "mydb2509");
+    qDebug() << "数据库连接池已初始化（按需按线程建立连接）";
 }
 
 OperateDB::~OperateDB()
 {
-    m_db.close();
+    // 连接由 DbPool 按线程持有，生命周期随连接池单例
 }
 
-//
-bool OperateDB::handleRegist(char *caName, const char *caPwd)
+// caPwdHash: 客户端传来的 SHA256(pwd)，固定 32 字节
+bool OperateDB::handleRegist(char *caName, const char *caPwdHash)
 {
-    //提前退出
-    //对指针参数判空，构建查询用户是否存在的sql语句
-    if(caName == NULL || caPwd == NULL){
+    if(caName == NULL || caPwdHash == NULL){
         return false;
     }
-//    QString sql = QString("select * from user_info where name = %1").arg(caName);
-    QString sql = QString("select * from user_info where name = '%1'").arg(caName);
-    qDebug() << "regist select sql" << sql;
-    QSqlQuery q;
-    //next 结果集 不成功执行    
-    if(!q.exec(sql) || q.next()){
-        return false;
+    QString name = fixedStr(caName, 32);
+    QByteArray clientHash(caPwdHash, 32);
+
+    QSqlQuery q(DbPool::instance().connection());
+    // 参数化查询，杜绝 SQL 注入
+    q.prepare("select id from user_info where name = ?");
+    q.addBindValue(name);
+    if(!q.exec() || q.next()){
+        return false; // 用户已存在
     }
-//    sql = QString("insert into user_info(name,pwd) values(%1,%2)").arg(caName).arg(caPwd);
-    //修正 对查询语句的姓名  加上引号
-    sql = QString("insert into user_info(name,pwd) values('%1','%2')").arg(caName).arg(caPwd);
-    qDebug() << "regist insert sql" << sql;
-    return q.exec(sql);//
+
+    QByteArray salt = Secure::randomHex(16);                 // 随机盐
+    QByteArray stored = Secure::serverPwdHash(clientHash, salt); // 加盐二次哈希
+    q.prepare("insert into user_info(name,pwd,salt) values(?,?,?)");
+    q.addBindValue(name);
+    q.addBindValue(QString::fromLatin1(stored));
+    q.addBindValue(QString::fromLatin1(salt));
+    return q.exec();
 }
 
-bool OperateDB::handleLogin(char *caName, const char *caPwd)
+// caPwdHash: 客户端传来的 SHA256(pwd)，固定 32 字节
+bool OperateDB::handleLogin(char *caName, const char *caPwdHash)
 {
-    //提前退出
-    if(caName == NULL || caPwd == NULL){
+    if(caName == NULL || caPwdHash == NULL){
         return false;
     }
-    QString sql = QString("select * from user_info where name = '%1' and pwd = '%2'").arg(caName).arg(caPwd);
-    qDebug() << "login select sql" << sql;
-    QSqlQuery q;
-    if(!q.exec(sql) || !q.next()){
-        return false;
-    }
+    QString name = fixedStr(caName, 32);
+    QByteArray clientHash(caPwdHash, 32);
 
-    sql = QString("update user_info set online = 1 where name = '%1'").arg(caName);
-    qDebug() << "login update sql" << sql;
-    return q.exec(sql);
+    QSqlQuery q(DbPool::instance().connection());
+    q.prepare("select pwd,salt from user_info where name = ?");
+    q.addBindValue(name);
+    if(!q.exec() || !q.next()){
+        return false;
+    }
+    QByteArray stored = q.value(0).toByteArray();
+    QByteArray salt = q.value(1).toByteArray();
+    if(salt.isEmpty()){
+        // 旧明文数据：不再支持，需重新注册（见报告中的迁移脚本）
+        qWarning() << "用户" << name << "仍为旧明文密码，请重新注册";
+        return false;
+    }
+    if(Secure::serverPwdHash(clientHash, salt) != stored){
+        return false;
+    }
+    q.prepare("update user_info set online = 1 where name = ?");
+    q.addBindValue(name);
+    return q.exec();
 }
 
 void OperateDB::handleOffline(const char *caName)
 {
-    //变量是指针，先判空
     if(caName == NULL){
         return;
     }
-    QString sql = QString("update user_info set online = 0 where name = '%1'").arg(caName);
-    qDebug() << "offline update sql" << sql;
-    QSqlQuery q;
-    q.exec(sql);
+    QSqlQuery q(DbPool::instance().connection());
+    q.prepare("update user_info set online = 0 where name = ?");
+    q.addBindValue(fixedStr(caName, 32));
+    q.exec();
 }
 
 int OperateDB::handleFindUser(const char *caName)
@@ -85,11 +105,10 @@ int OperateDB::handleFindUser(const char *caName)
     if(caName == NULL){
         return -2;
     }
-    QString sql = QString("select online from user_info where name = '%1'").arg(caName);
-    qDebug() << "finderUser select sql" << sql;
-    QSqlQuery q;
-    q.exec(sql);
-    if(q.next()){
+    QSqlQuery q(DbPool::instance().connection());
+    q.prepare("select online from user_info where name = ?");
+    q.addBindValue(fixedStr(caName, 32));
+    if(q.exec() && q.next()){
         return q.value(0).toInt();
     }
     return -1;
@@ -97,12 +116,9 @@ int OperateDB::handleFindUser(const char *caName)
 
 QStringList OperateDB::handleOnlineUser()
 {
-    QString sql = QString("select name from user_info where online = 1");
-    qDebug() << "OnlineUser select sql" << sql;
-    QSqlQuery q;
-    q.exec(sql);
+    QSqlQuery q(DbPool::instance().connection());
+    q.exec("select name from user_info where online = 1");
     QStringList result;
-    result.clear();
     while(q.next()){
         result.append(q.value(0).toString());
     }
@@ -114,30 +130,28 @@ int OperateDB::handleAdjudgeAddFriend(const char *caCurName, const char *caTarNa
     if(caCurName == NULL || caTarName == NULL){
         return -1;
     }
-    QString sql = QString(R"(
-                          select * from friend where
-                          (
-                          user_id=(select id from user_info where name = '%1')
-                          and
-                          friend_id=(select id from user_info where name = '%2')
-                          )
-                          or
-                          (
-                          user_id=(select id from user_info where name = '%2')
-                          and
-                          friend_id=(select id from user_info where name = '%1')
-                          );
-                          )").arg(caCurName).arg(caTarName);
-    qDebug() << "handleAdjudgeAddFriend select friend:" << sql;
-    QSqlQuery q;
-    q.exec(sql);
-    if(q.next()){
-        return -2;//已经是好友
+    QString cur = fixedStr(caCurName, 32);
+    QString tar = fixedStr(caTarName, 32);
+
+    QSqlQuery q(DbPool::instance().connection());
+    q.prepare(R"(
+              select * from friend where
+              ( user_id=(select id from user_info where name=?)
+                and friend_id=(select id from user_info where name=?) )
+              or
+              ( user_id=(select id from user_info where name=?)
+                and friend_id=(select id from user_info where name=?) )
+              )");
+    q.addBindValue(cur);
+    q.addBindValue(tar);
+    q.addBindValue(tar);
+    q.addBindValue(cur);
+    if(q.exec() && q.next()){
+        return -2; // 已经是好友
     }
-    sql = QString("select online from user_info where name = '%1'").arg(caTarName);
-    qDebug() << "handleAdjudgeAddFriend select online:" << sql;
-    q.exec(sql);
-    if(q.next()){
+    q.prepare("select online from user_info where name = ?");
+    q.addBindValue(tar);
+    if(q.exec() && q.next()){
         return q.value(0).toInt();
     }
     return 1;
@@ -145,37 +159,40 @@ int OperateDB::handleAdjudgeAddFriend(const char *caCurName, const char *caTarNa
 
 bool OperateDB::handleAgreeAddFriend(const char *caCurName, const char *caTarName)
 {
-    QString sql = QString(R"(
-                          insert into friend(user_id,friend_id)
-                          select u1.id,u2.id
-                          from user_info u1, user_info u2
-                          where u1.name = '%1' and u2.name = '%2';
-                          )").arg(caCurName).arg(caTarName);
-    qDebug() << "handleAgreeAddFriend select friend:" << sql;
-    QSqlQuery q;
-    return q.exec(sql);
+    if(caCurName == NULL || caTarName == NULL){
+        return false;
+    }
+    QSqlQuery q(DbPool::instance().connection());
+    q.prepare(R"(
+              insert into friend(user_id,friend_id)
+              select u1.id,u2.id from user_info u1, user_info u2
+              where u1.name = ? and u2.name = ?
+              )");
+    q.addBindValue(fixedStr(caCurName, 32));
+    q.addBindValue(fixedStr(caTarName, 32));
+    return q.exec();
 }
 
 QStringList OperateDB::handleUpdateFriend(const char *caName)
 {
     QStringList result;
-    result.clear();
     if(caName == NULL){
         return result;
     }
-    QString sql = QString(R"(select name from user_info
-                          where online = 1 and id in (
-                          select user_id  from friend where friend_id =
-                          (select id from user_info where name = '%1')
-                          union
-                          select friend_id from friend where user_id =
-                          (select id from user_info where name = '%1')
-                          ))").arg(caName);
-    qDebug() << "handleUpdateFriend select sql" << sql;
-    QSqlQuery q;
-    q.exec(sql);    
-    while(q.next()){
-        result.append(q.value(0).toString());
+    QString name = fixedStr(caName, 32);
+    QSqlQuery q(DbPool::instance().connection());
+    q.prepare(R"(select name from user_info
+              where online = 1 and id in (
+              select user_id from friend where friend_id = (select id from user_info where name = ?)
+              union
+              select friend_id from friend where user_id = (select id from user_info where name = ?)
+              ))");
+    q.addBindValue(name);
+    q.addBindValue(name);
+    if(q.exec()){
+        while(q.next()){
+            result.append(q.value(0).toString());
+        }
     }
     return result;
 }
@@ -185,25 +202,25 @@ bool OperateDB::handleDeleteFriend(const char *caCurName, const char *caTarName)
     if(caCurName == NULL || caTarName == NULL){
         return false;
     }
-    QString sql = QString(R"(
-                          delete from friend where 
-                          (
-                          user_id = (select id from user_info where name = '%1')
-                          and
-                          friend_id = (select id from user_info where name = '%2')
-                          )
-                          or
-                          (
-                          user_id = (select id from user_info where name = '%2')
-                          and
-                          friend_id = (select id from user_info where name = '%1')
-                          )
-                          )").arg(caCurName).arg(caTarName);
-    QSqlQuery q;
-    return q.exec(sql);
+    QString cur = fixedStr(caCurName, 32);
+    QString tar = fixedStr(caTarName, 32);
+    QSqlQuery q(DbPool::instance().connection());
+    q.prepare(R"(
+              delete from friend where
+              ( user_id = (select id from user_info where name = ?)
+                and friend_id = (select id from user_info where name = ?) )
+              or
+              ( user_id = (select id from user_info where name = ?)
+                and friend_id = (select id from user_info where name = ?) )
+              )");
+    q.addBindValue(cur);
+    q.addBindValue(tar);
+    q.addBindValue(tar);
+    q.addBindValue(cur);
+    return q.exec();
 }
 
 OperateDB::OperateDB(QObject *parent) : QObject(parent)
 {
-    m_db = QSqlDatabase::addDatabase("QMYSQL");
+    // 数据库连接由 DbPool 按线程创建，这里不再建全局连接
 }

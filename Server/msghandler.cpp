@@ -1,9 +1,21 @@
 #include "msghandler.h"
 #include "mytcpserver.h"
 #include "operatedb.h"
+#include "pathguard.h"
+#include "filehash.h"
 #include "server.h"
 #include<QDebug>
 #include <QDir>
+#include <QFileInfo>
+// 从定长 char[] 中取 C 字符串（避免读到未初始化的尾部）
+static QString fixedName(const char *p, int max = 32)
+{
+    if (!p) return QString();
+    int n = 0;
+    while (n < max && p[n] != '\0') ++n;
+    return QString::fromUtf8(p, n);
+}
+
 MsgHandler::MsgHandler()
 {
     
@@ -16,7 +28,8 @@ PDU *MsgHandler::handleRegist()
     //取出用户名和密码并复制
     memcpy(caName,pdu->caData,32);
     memcpy(caPwd,pdu->caData+32,32);
-    qDebug() << "regist caName" << caName << "caPwd" << caPwd;
+    qDebug() << "regist caName" << caName
+             << "caPwdHash" << QByteArray(caPwd,32).toHex();
     //调用OperateDB中的注册函数 查询用户是否存在
     bool res = OperateDB::getInstance().handleRegist(caName,caPwd);
     qDebug() << "regist res" << res;
@@ -37,7 +50,8 @@ PDU *MsgHandler::handleLogin(QString &strLoginName)
     char caPwd[32] = {'\0'};
     memcpy(caName,pdu->caData,32);
     memcpy(caPwd,pdu->caData+32,32);
-    qDebug() << "login caName" << caName << "caPwd" << caPwd;
+    qDebug() << "login caName" << caName
+             << "caPwdHash" << QByteArray(caPwd,32).toHex();
     bool res = OperateDB::getInstance().handleLogin(caName,caPwd);
     qDebug() << "login res" << res;
     if (res){
@@ -169,11 +183,23 @@ void MsgHandler::handleChat()
 //构建响应pdu，结果放入cadata中，类型赋值，返回响应pdu
 PDU *MsgHandler::handleMkdir()
 {
-    QString strPath = QString("%1/%2").arg(pdu->caMsg).arg(pdu->caData);
-    qDebug() << "handlemkdir strPath" << strPath;
-    QDir dir;
-    bool ret = dir.mkdir(strPath);
-    qDebug() << "handlemkdir ret" << ret;
+    QString strDirName = fixedName(pdu->caData);
+    if(!PathGuard::isSafeName(strDirName)){
+        PDU* respdu = initPDU(0);
+        respdu->uiType = ENUM_TYPE_MKDIR_RES;
+        bool ret = false;
+        memcpy(respdu->caData,&ret,sizeof (bool));
+        return respdu;
+    }
+    QString strPath = PathGuard::resolveWithin(
+                Server::getInstance().m_strRootPath, m_strLoginName,
+                QString("%1/%2").arg(pdu->caMsg).arg(strDirName));
+    bool ret = false;
+    if(!strPath.isEmpty()){
+        QDir dir;
+        ret = dir.mkdir(strPath);
+    }
+    qDebug() << "handlemkdir strPath" << strPath << "ret" << ret;
     PDU* respdu = initPDU(0);
     respdu->uiType = ENUM_TYPE_MKDIR_RES;
     memcpy(respdu->caData,&ret,sizeof (bool));
@@ -188,9 +214,20 @@ PDU *MsgHandler::handleMkdir()
 //返回
 PDU *MsgHandler::handleFlushFile()
 {
-    QDir dir(pdu->caMsg);
+    QString strPath = PathGuard::resolveWithin(
+                Server::getInstance().m_strRootPath, m_strLoginName,
+                QString::fromUtf8(pdu->caMsg));
+    if(strPath.isEmpty()){
+        PDU* respdu = initPDU(0);
+        respdu->uiType = ENUM_TYPE_FLUSH_FILE_RES;
+        return respdu; // 越权路径：返回空列表
+    }
+    QDir dir(strPath);
     QFileInfoList fileInfoList = dir.entryInfoList();
-    PDU* respdu = initPDU((fileInfoList.size() - 2) * sizeof (FileInfo));
+    // 防御：目录不存在时 entryInfoList 为空，size()-2 会下溢成巨大无符号数
+    int itemCount = fileInfoList.size() - 2;
+    if(itemCount < 0) itemCount = 0;
+    PDU* respdu = initPDU(itemCount * sizeof (FileInfo));
     respdu->uiType = ENUM_TYPE_FLUSH_FILE_RES;
     for(int i = 0,j = 0;i < fileInfoList.size();i++){
         if(fileInfoList[i].fileName() == "." || fileInfoList[i].fileName() == ".."){
@@ -216,14 +253,19 @@ PDU *MsgHandler::handleFlushFile()
 //返回
 PDU *MsgHandler::handleDeleteFile()
 {
-    QFileInfo fileInfo(pdu->caMsg);
-    int ret;
-    if(fileInfo.isDir()){
-        QDir dir(pdu->caMsg);
-        ret = dir.removeRecursively();
-    }else {
-        QFile file;
-        ret = file.remove(pdu->caMsg);
+    QString strPath = PathGuard::resolveWithin(
+                Server::getInstance().m_strRootPath, m_strLoginName,
+                QString::fromUtf8(pdu->caMsg));
+    int ret = 0;
+    if(!strPath.isEmpty()){
+        QFileInfo fileInfo(strPath);
+        if(fileInfo.isDir()){
+            QDir dir(strPath);
+            ret = dir.removeRecursively();
+        }else {
+            QFile file;
+            ret = file.remove(strPath);
+        }
     }
     qDebug() << "handleDeleteFile ret" << ret;
     PDU* respdu = initPDU(0);
@@ -241,14 +283,20 @@ PDU *MsgHandler::handleDeleteFile()
 //返回
 PDU *MsgHandler::handleRenameFile()
 {
-    char caOldName[32] = {'\0'};
-    char caNewName[32] = {'\0'};
-    memcpy(caOldName,pdu->caData,32);
-    memcpy(caNewName,pdu->caData + 32,32);
-    QString strOldPath = QString("%1/%2").arg(pdu->caMsg).arg(caOldName);
-    QString strNewPath = QString("%1/%2").arg(pdu->caMsg).arg(caNewName);
-    QDir dir;
-    bool ret = dir.rename(strOldPath,strNewPath);
+    QString strOldName = fixedName(pdu->caData);
+    QString strNewName = fixedName(pdu->caData + 32);
+    QString strOldPath = PathGuard::resolveWithin(
+                Server::getInstance().m_strRootPath, m_strLoginName,
+                QString("%1/%2").arg(pdu->caMsg).arg(strOldName));
+    QString strNewPath = PathGuard::resolveWithin(
+                Server::getInstance().m_strRootPath, m_strLoginName,
+                QString("%1/%2").arg(pdu->caMsg).arg(strNewName));
+    bool ret = false;
+    if(!strOldPath.isEmpty() && !strNewPath.isEmpty()
+            && PathGuard::isSafeName(strNewName)){
+        QDir dir;
+        ret = dir.rename(strOldPath,strNewPath);
+    }
     PDU* respdu = initPDU(0);
     respdu->uiType = ENUM_TYPE_RENAME_FILE_RES;
     memcpy(respdu->caData,&ret,sizeof (bool));
@@ -267,17 +315,38 @@ PDU *MsgHandler::handleRenameFile()
 //返回
 PDU *MsgHandler::handleUploadFileInit()
 {
-    char caFileName[32] = {'\0'};
-    memcpy(caFileName,pdu->caData,32);
+    QString strFileName = fixedName(pdu->caData);
+    if(!PathGuard::isSafeName(strFileName)){
+        PDU* respdu = initPDU(0);
+        respdu->uiType = ENUM_TYPE_UPLOAD_FILE_INIT_RES;
+        bool ret = false;
+        memcpy(respdu->caData,&ret,sizeof (bool));
+        return respdu;
+    }
     m_iUploadFileSize = 0;
     memcpy(&m_iUploadFileSize,pdu->caData + 32,sizeof (qint64));
-    QString strPath = QString("%1/%2").arg(pdu->caMsg).arg(caFileName);
-    m_fUploadFile.setFileName(strPath);
-    m_iUploadFileReceived = 0;
-    bool ret = m_fUploadFile.open(QIODevice::WriteOnly);
+    QString strPath = PathGuard::resolveWithin(
+                Server::getInstance().m_strRootPath, m_strLoginName,
+                QString("%1/%2").arg(pdu->caMsg).arg(strFileName));
+    bool ret = false;
+    m_iUploadFileReceived = 0; // 已接收字节数（断点续传起点）
+    if(!strPath.isEmpty()){
+        m_fUploadFile.setFileName(strPath);
+        // 断点续传：若部分文件已存在且未超过目标大小，从已有长度继续写
+        QFileInfo info(strPath);
+        if(info.exists() && info.size() > 0 && info.size() < m_iUploadFileSize){
+            // 续传：保留已有内容，从已有长度处覆盖写（配合 DATA 中的 offset）
+            m_iUploadFileReceived = info.size();
+            ret = m_fUploadFile.open(QIODevice::WriteOnly);
+        }else{
+            ret = m_fUploadFile.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        }
+    }
     PDU* respdu  = initPDU(0);
     respdu->uiType = ENUM_TYPE_UPLOAD_FILE_INIT_RES;
     memcpy(respdu->caData,&ret,sizeof (bool));
+    // caData+8 回带断点续传起点（客户端据此 seek）
+    memcpy(respdu->caData + sizeof(bool) + 4, &m_iUploadFileReceived, sizeof(qint64));
     return respdu;
 }
 
@@ -288,11 +357,18 @@ PDU *MsgHandler::handleUploadFileInit()
 //构建响应pdu，类型赋值，返回
 PDU *MsgHandler::handleUploadFileData()
 {
+    // 多线程分片上传：caData 前 8 字节是本片的写入偏移，乱序到达也能正确归位
+    qint64 offset = 0;
+    memcpy(&offset, pdu->caData, sizeof(qint64));
+    if(offset >= 0){
+        m_fUploadFile.seek(offset);
+    }
     m_fUploadFile.write(pdu->caMsg,pdu->uiMsgLen);
     m_iUploadFileReceived += pdu->uiMsgLen;
     if(m_iUploadFileReceived < m_iUploadFileSize){
-        return NULL;
+        return NULL; // 还有分片未到
     }
+    m_fUploadFile.flush();
     m_fUploadFile.close();
     PDU* respdu = initPDU(0);
     respdu->uiType = ENUM_TYPE_UPLOAD_FILE_DATA_RES;
@@ -315,14 +391,21 @@ PDU *MsgHandler::handleDownloadFile(PDU *pdu)
         memcpy(respdu->caData,&ret,sizeof (int));
         return respdu;
     }
-    QFileInfo fileInfo(pdu->caMsg);
-    qint64 fileSize = fileInfo.size();
-    qDebug() << "handleDownloadFile pdu->caMsg" << pdu->caMsg;
-    m_fDownloadFile.setFileName(pdu->caMsg);
-    if(m_fDownloadFile.open(QIODevice::ReadOnly)){
-        m_bDownload = true;
+    QString strPath = PathGuard::resolveWithin(
+                Server::getInstance().m_strRootPath, m_strLoginName,
+                QString::fromUtf8(pdu->caMsg));
+    qint64 fileSize = 0;
+    if(!strPath.isEmpty()){
+        QFileInfo fileInfo(strPath);
+        fileSize = fileInfo.size();
+        m_fDownloadFile.setFileName(strPath);
+        if(m_fDownloadFile.open(QIODevice::ReadOnly)){
+            m_bDownload = true;
+        } else {
+            ret = -1;
+        }
     } else {
-        ret = -1;
+        ret = -1; // 越权路径
     }
     qDebug() << "handleDownloadFile ret" << ret;
     memcpy(respdu->caData,&ret,sizeof (int));
@@ -351,10 +434,59 @@ PDU *MsgHandler::handleDownloadFileData(MyTcpSocket *socket)
     }
     m_bDownload = false;
     m_fDownloadFile.close();
-    free(respdu);
+    freePDU(respdu);
     respdu = NULL;
     qDebug() << "handleDownloadFileData end";
     return NULL;
+}
+
+// 秒传预检：caData 前 32 字节为目标文件名；caMsg = "32位MD5|目标目录路径"
+PDU *MsgHandler::handleUploadMd5Check()
+{
+    QByteArray body = QByteArray(pdu->caMsg, pdu->uiMsgLen);
+    QList<QByteArray> parts = body.split('|');
+    QString md5 = parts.size() >= 2 ? QString::fromLatin1(parts[0]) : QString();
+    QByteArray pathBytes = parts.size() >= 2 ? parts[1] : QByteArray();
+
+    QString strFileName = fixedName(pdu->caData);
+    bool hit = false;
+    if (!md5.isEmpty() && PathGuard::isSafeName(strFileName)) {
+        QString src = FileHash::instance().find(md5);
+        if (!src.isEmpty()) {
+            QString dstDir = PathGuard::resolveWithin(
+                        Server::getInstance().m_strRootPath, m_strLoginName,
+                        QString::fromUtf8(pathBytes.constData()));
+            if (!dstDir.isEmpty()) {
+                QString dst = dstDir + "/" + strFileName;
+                if (QFile::copy(src, dst)) {
+                    FileHash::instance().add(md5, dst);
+                    FileHash::instance().save();
+                    hit = true;
+                    qDebug() << "秒传命中" << md5 << src << "->" << dst;
+                }
+            }
+        }
+    }
+    PDU* respdu = initPDU(0);
+    respdu->uiType = ENUM_TYPE_UPLOAD_MD5_CHECK_RES;
+    memcpy(respdu->caData, &hit, sizeof(bool));
+    return respdu;
+}
+
+// 上传完成后记录哈希：caData=文件名, caMsg=MD5 hex, 路径取当前会话上传目录
+void MsgHandler::handleFileMd5Record()
+{
+    QString md5 = QString::fromUtf8(pdu->caMsg, pdu->uiMsgLen);
+    QString name = fixedName(pdu->caData);
+    if (md5.isEmpty() || !PathGuard::isSafeName(name)) return;
+
+    // 使用 m_fUploadFile 上次绑定的文件路径（上传刚完成）
+    QString path = m_fUploadFile.fileName();
+    if (!path.isEmpty() && QFileInfo::exists(path)) {
+        FileHash::instance().add(md5, path);
+        FileHash::instance().save();
+        qDebug() << "记录文件哈希" << md5 << path;
+    }
 }
 
 

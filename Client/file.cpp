@@ -2,8 +2,10 @@
 #include "file.h"
 #include "ui_file.h"
 #include "uploader.h"
+#include "secure.h"
 
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QInputDialog>
 #include <QMessageBox>
 
@@ -44,12 +46,28 @@ void File::flushFile()
 //读取的返回值为0时，结束循环，小于0时，弹窗提示
 //更新pdu的消息长度和总长度
 //发送给服务器 循环结束关闭文件
-void File::uploadFile()
+void File::uploadFile(qint64 startOffset)
 {
-    Uploader* uploader = new Uploader(m_strUploadFilePath);
-    connect(uploader,&Uploader::errorMsg,this,&File::uploadErrorBox,Qt::QueuedConnection);
-    connect(uploader,&Uploader::uploadPDU,&Client::getInstance(),&Client::sendMsg,Qt::QueuedConnection);
-    uploader->start();
+    // 多线程分片上传：先按剩余大小切成 N 片，每个 Uploader 在独立线程中发送。
+    // 分片数取 4，与服务端线程池大小匹配；小文件退化为单片，避免线程开销。
+    const qint64 remaining = m_iPendingFileSize - startOffset;
+    if(remaining <= 0){
+        return;
+    }
+    const int maxSlices = 4;
+    const qint64 CHUNK = 4096;
+    int slices = static_cast<int>(qMin<qint64>(maxSlices, (remaining + CHUNK - 1) / CHUNK));
+    if(slices < 1) slices = 1;
+    qint64 sliceSize = (remaining + slices - 1) / slices;
+
+    for(int i = 0; i < slices; ++i){
+        qint64 s = startOffset + i * sliceSize;
+        qint64 e = qMin(startOffset + (i + 1) * sliceSize, m_iPendingFileSize);
+        Uploader* uploader = new Uploader(m_strUploadFilePath, s, e);
+        connect(uploader,&Uploader::errorMsg,this,&File::uploadErrorBox,Qt::QueuedConnection);
+        connect(uploader,&Uploader::uploadPDU,&Client::getInstance(),&Client::sendMsg,Qt::QueuedConnection);
+        uploader->start();
+    }
 }
 
 //释放上一轮旧数据内存
@@ -64,12 +82,35 @@ void File::updateFileList(QList<FileInfo *> pFileInfoList)
     ui->listWidget->clear();
     foreach(FileInfo * pFileInfo,pFileInfoList){
         QListWidgetItem* pItem = new QListWidgetItem;
+        QString name = QString::fromUtf8(pFileInfo->caName);
         if(pFileInfo->iFileType == 0){
-            pItem->setIcon(QIcon(QPixmap(":/dir.png")));
+            // 文件夹：优先用系统主题图标，回退到项目自带图标
+            QIcon icon = QIcon::fromTheme("folder");
+            pItem->setIcon(icon.isNull() ? QIcon(QPixmap(":/dir.png")) : icon);
         }else {
-            pItem->setIcon(QIcon(QPixmap(":/file.png")));
+            // 按扩展名选择图标：图片 / 文本 / 视频 / 压缩包 / 通用文件
+            QString suffix = QFileInfo(name).suffix().toLower();
+            QString theme;
+            if(suffix == "png" || suffix == "jpg" || suffix == "jpeg"
+                    || suffix == "gif" || suffix == "bmp" || suffix == "webp"){
+                theme = "image-x-generic";
+            }else if(suffix == "txt" || suffix == "md" || suffix == "cpp"
+                     || suffix == "h" || suffix == "py" || suffix == "json"){
+                theme = "text-x-generic";
+            }else if(suffix == "mp4" || suffix == "avi" || suffix == "mkv" || suffix == "mov"){
+                theme = "video-x-generic";
+            }else if(suffix == "zip" || suffix == "rar" || suffix == "7z" || suffix == "tar" || suffix == "gz"){
+                theme = "package-x-generic";
+            }else if(suffix == "mp3" || suffix == "wav" || suffix == "flac"){
+                theme = "audio-x-generic";
+            }else{
+                theme = "text-x-generic";
+            }
+            QIcon icon = QIcon::fromTheme(theme);
+            pItem->setIcon(icon.isNull() ? QIcon(QPixmap(":/file.png")) : icon);
         }
-        pItem->setText(pFileInfo->caName);
+        pItem->setText(name);
+        pItem->setToolTip(name); // 文件名过长时可悬停查看
         ui->listWidget->addItem(pItem);
     }
 }
@@ -185,7 +226,8 @@ void File::on_rename_PB_clicked()
 void File::on_listWidget_itemDoubleClicked(QListWidgetItem *item)
 {
     foreach(FileInfo* pFileInfo,m_pFileInfoList){
-        if(pFileInfo->caName == item->text() && pFileInfo->iFileType != 0){
+        // iFileType: 0=文件夹, 1=普通文件；双击普通文件不进入目录
+        if(QString::fromUtf8(pFileInfo->caName) == item->text() && pFileInfo->iFileType != 0){
             return;
         }
     }
@@ -224,14 +266,47 @@ void File::on_upload_PB_clicked()
         return;
     }
     int index = m_strUploadFilePath.lastIndexOf('/');
-    QString strFileName = m_strUploadFilePath.right(m_strUploadFilePath.size() - index - 1);
+    m_strPendingFileName = m_strUploadFilePath.right(m_strUploadFilePath.size() - index - 1);
     QFile file(m_strUploadFilePath);
-    qint64 iFileSize = file.size();
-    PDU* pdu = initPDU(m_strCurPath.toStdString().size() + 1);
+    m_iPendingFileSize = file.size();
+
+    // 秒传优化：先算文件 MD5，发预检请求。命中则服务端直接复制，省去上传流量。
+    bool ok = false;
+    m_strPendingMd5 = QString::fromLatin1(Secure::fileMd5(m_strUploadFilePath, &ok));
+    if(!ok){
+        QMessageBox::warning(this,"上传","计算文件 MD5 失败");
+        return;
+    }
+    QByteArray body = m_strPendingMd5.toLatin1() + "|" + m_strCurPath.toUtf8();
+    PDU* pdu = initPDU(body.size());
+    pdu->uiType = ENUM_TYPE_UPLOAD_MD5_CHECK_REQ;
+    memcpy(pdu->caData, m_strPendingFileName.toUtf8().constData(),
+           qMin<size_t>(31, m_strPendingFileName.toUtf8().size()));
+    memcpy(pdu->caMsg, body.constData(), body.size());
+    Client::getInstance().sendMsg(pdu);
+}
+
+// 预检返回未命中时，执行正常的上传初始化
+void File::startUploadAfterCheck()
+{
+    PDU* pdu = initPDU(m_strCurPath.toUtf8().size() + 1);
     pdu->uiType = ENUM_TYPE_UPLOAD_FILE_INIT_REQ;
-    memcpy(pdu->caData,strFileName.toStdString().c_str(),32);
-    memcpy(pdu->caData + 32,&iFileSize,sizeof (qint64));
-    memcpy(pdu->caMsg,m_strCurPath.toStdString().c_str(),m_strCurPath.toStdString().size());
+    QByteArray nameBytes = m_strPendingFileName.toUtf8().left(31);
+    memcpy(pdu->caData, nameBytes.constData(), nameBytes.size());
+    memcpy(pdu->caData + 32, &m_iPendingFileSize, sizeof(qint64));
+    memcpy(pdu->caMsg, m_strCurPath.toUtf8().constData(), m_strCurPath.toUtf8().size());
+    Client::getInstance().sendMsg(pdu);
+}
+
+// 上传完成（UPLOAD_FILE_DATA_RES）后，通知服务端把 md5 与文件路径关联
+void File::recordUploadedFileMd5()
+{
+    QByteArray md5 = m_strPendingMd5.toLatin1();
+    PDU* pdu = initPDU(md5.size());
+    pdu->uiType = ENUM_TYPE_FILE_MD5_RECORD_REQ;
+    QByteArray nameBytes = m_strPendingFileName.toUtf8().left(31);
+    memcpy(pdu->caData, nameBytes.constData(), nameBytes.size());
+    memcpy(pdu->caMsg, md5.constData(), md5.size());
     Client::getInstance().sendMsg(pdu);
 }
 

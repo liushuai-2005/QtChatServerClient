@@ -1,9 +1,11 @@
 #include "mytcpserver.h"
 #include "server.h"
+#include "filehash.h"
 #include "ui_server.h"
 
 #include <QFile>
 #include <QDebug>
+#include <QDir>
 
 Server::Server(QWidget *parent)
     : QWidget(parent)
@@ -11,6 +13,9 @@ Server::Server(QWidget *parent)
 {
     ui->setupUi(this);
     loadConfig();
+    // 确保文件根目录存在，否则注册时 mkdir 用户目录会失败（父目录不存在）
+    QDir().mkpath(m_strRootPath);
+    FileHash::instance().load(m_strRootPath); // 加载秒传哈希索引
     MyTcpServer::getInstance().listen(QHostAddress(m_strIP),m_usPort);
 }
 

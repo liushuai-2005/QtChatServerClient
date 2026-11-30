@@ -23,10 +23,16 @@ public:
     explicit File(QWidget *parent = nullptr);
     ~File();
     void flushFile();
-    void uploadFile();
+    void uploadFile(qint64 startOffset = 0);
     void updateFileList(QList<FileInfo*> pFileInfoList);
     void downloadFile(qint64 iFileSize);
     void downloadFileData(char* buffer,int size);
+    // 秒传流程：上传前预检 MD5，命中则跳过数据传输
+    void startUploadAfterCheck();          // 预检完成后执行真正上传
+    void recordUploadedFileMd5();          // 上传完成后通知服务端记录哈希
+    QString m_strPendingFileName;          // 待上传文件名
+    qint64  m_iPendingFileSize;            // 待上传文件大小
+    QString m_strPendingMd5;               // 待上传文件 MD5
 
 
 public slots:

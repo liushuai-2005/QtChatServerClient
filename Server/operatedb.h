@@ -28,7 +28,7 @@ private:
     explicit OperateDB(QObject *parent = nullptr);
     OperateDB(const OperateDB& instance) = delete;
     OperateDB& operator=(const OperateDB&) = delete;
-    QSqlDatabase m_db;
+    // 连接交由 DbPool 按线程管理，此处不再持有单一 QSqlDatabase
 
 signals:
 

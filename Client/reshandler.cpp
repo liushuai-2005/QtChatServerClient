@@ -149,10 +149,11 @@ void ResHandler::handleChat()
     }
     char caCurName[32] = {'\0'};
     memcpy(caCurName,pdu->caData,32);
-    //输入聊天内容后，点击发送，好友那没有出现聊天内容
-//    QString strChatMsg = QString("%1:%2").arg(caCurName).arg(strChatMsg);
-    //修改过后显示了乱码问号字符，输入中文你好出现bug，英文和数字正常
-    QString strChatMsg = QString("%1:%2").arg(caCurName).arg(pdu->caMsg);
+    // caMsg 不是以 '\0' 结尾的字符串，必须按 uiMsgLen 取长度并用 UTF-8 解码，
+    // 否则中文会出现乱码/问号（原直接用 char* 构造 QString 是 bug）
+    QString strCurName = QString::fromUtf8(caCurName);
+    QString strChatBody = QString::fromUtf8(pdu->caMsg, pdu->uiMsgLen);
+    QString strChatMsg = QString("%1:%2").arg(strCurName).arg(strChatBody);
 
     c->updateShow_TE(strChatMsg);
     c->m_strChatName = caCurName;
@@ -221,10 +222,16 @@ void ResHandler::handleUploadFileInit()
 {
     bool ret;
     memcpy(&ret,pdu->caData,sizeof (bool));
-    qDebug() << "handleUploadFileInit ret" <<ret;
+    qint64 offset = 0;
+    memcpy(&offset, pdu->caData + sizeof(bool) + 4, sizeof(qint64));
+    qDebug() << "handleUploadFileInit ret" << ret << "resume offset" << offset;
     if(ret){
-        Index::getInstance().getFile()->flushFile();
-        QMessageBox::information(&Index::getInstance(),"提示","上传文件成功");
+        if(offset > 0){
+            QMessageBox::information(&Index::getInstance(),"上传",
+                                     QString("检测到未完成上传，从 %1 字节处续传").arg(offset));
+        }
+        // 真正开始上传（从 offset 续传）；数据传完会收到 UPLOAD_FILE_DATA_RES
+        Index::getInstance().getFile()->uploadFile(offset);
     }else{
         QMessageBox::information(&Index::getInstance(),"提示","上传文件失败");
     }
@@ -232,6 +239,8 @@ void ResHandler::handleUploadFileInit()
 
 void ResHandler::handleUploadFileData()
 {
+    // 通知服务端记录该文件 MD5，供后续秒传命中
+    Index::getInstance().getFile()->recordUploadedFileMd5();
     QMessageBox::information(&Index::getInstance(),"提示","上传文件完成");
     Index::getInstance().getFile()->flushFile();
 }
@@ -258,5 +267,19 @@ void ResHandler::handleDownloadFileData(PDU *pdu)
 {
     qDebug() << "handleDownloadFileData start";
     Index::getInstance().getFile()->downloadFileData(pdu->caMsg,pdu->uiMsgLen);
+}
+
+// 秒传预检响应：命中则直接刷新列表；未命中才走正常上传
+void ResHandler::handleUploadMd5Check()
+{
+    bool hit = false;
+    memcpy(&hit, pdu->caData, sizeof(bool));
+    File* file = Index::getInstance().getFile();
+    if(hit){
+        QMessageBox::information(&Index::getInstance(), "上传文件", "秒传成功，文件已在服务器");
+        file->flushFile();
+    }else{
+        file->startUploadAfterCheck();
+    }
 }
 

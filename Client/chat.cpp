@@ -28,13 +28,15 @@ void Chat::on_send_PB_clicked()
     }
     ui->input_LE->clear();
     QString strCurName = Client::getInstance().m_strLoginName;
-    //此处有bug 乱码的bug
-//    PDU* pdu = initPDU(strMsg.size());
-    PDU* pdu = initPDU(strMsg.toStdString().size());
+    // UTF-8 字节数作为柔性数组长度，接收端按 uiMsgLen 用 fromUtf8 解码，中文不再乱码
+    QByteArray msgBytes = strMsg.toUtf8();
+    QByteArray curBytes = strCurName.toUtf8().left(31);
+    QByteArray tarBytes = m_strChatName.toUtf8().left(31);
+    PDU* pdu = initPDU(msgBytes.size());
     pdu->uiType = ENUM_TYPE_CHAT_REQ;
-    memcpy(pdu->caData,strCurName.toStdString().c_str(),32);
-    memcpy(pdu->caData+32,m_strChatName.toStdString().c_str(),32);
-    memcpy(pdu->caMsg,strMsg.toStdString().c_str(),strMsg.toStdString().size());
+    memcpy(pdu->caData,curBytes.constData(),curBytes.size());
+    memcpy(pdu->caData+32,tarBytes.constData(),tarBytes.size());
+    memcpy(pdu->caMsg,msgBytes.constData(),msgBytes.size());
     Client::getInstance().sendMsg(pdu);
 }
 

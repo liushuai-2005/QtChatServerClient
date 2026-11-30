@@ -29,6 +29,7 @@ public:
     void handleUploadFileData();
     void handleDownloadFile(PDU* pdu);
     void handleDownloadFileData(PDU* pdu);
+    void handleUploadMd5Check();   // 秒传预检响应
 };
 
 #endif // RESHANDLER_H

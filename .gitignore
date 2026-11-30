@@ -20,3 +20,21 @@ Demo/
 # 系统缓存
 Thumbs.db
 .DS_Store
+
+# 编译中间产物
+Makefile*
+object_script.*
+.qmake.stash
+*.so
+*.pdb
+*.ilk
+
+# 编辑器 / 临时文件
+*.autosave
+.vscode/
+.idea/
+
+# 运行时数据
+filesys/
+*.filehash.ini
+*.log

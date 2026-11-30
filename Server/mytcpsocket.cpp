@@ -25,12 +25,20 @@ void MyTcpSocket::recvMsg()
     buffer.append(data);
     while (buffer.size() >= int(sizeof (PDU))) {
         PDU* pdu = (PDU*)buffer.data();
-        if(buffer.size() < int(pdu->uiTotalLen)){
-            break;
+        uint totalLen = pdu->uiTotalLen;
+        // 校验长度合法性，避免畸形包导致无限等待或超大内存申请
+        if(totalLen < sizeof (PDU) || totalLen > 16 * 1024 * 1024){
+            qDebug() << "非法 PDU 长度，断开连接" << totalLen;
+            buffer.clear();
+            this->disconnectFromHost();
+            return;
+        }
+        if((uint)buffer.size() < totalLen){
+            break; // 半包：等待后续数据
         }
         PDU* respdu = handleMsg(pdu);
         sendMsg(respdu);
-        buffer.remove(0,pdu->uiTotalLen);
+        buffer.remove(0,totalLen);
     }
 
 }
@@ -56,7 +64,7 @@ void MyTcpSocket::sendMsg(PDU *pdu)
              << "caData" << pdu->caData
              <<"caData + 32" << pdu->caData+32
              <<"caMsg" << pdu->caMsg;
-    free(pdu);
+    freePDU(pdu);
     pdu = NULL;
 }
 
@@ -85,6 +93,7 @@ PDU *MyTcpSocket::handleMsg(PDU *pdu)
             return NULL;
         }
     m_pmh->pdu = pdu;
+    m_pmh->m_strLoginName = m_strLoginName; // 同步身份，供路径越权校验使用
     PDU* respdu = NULL;
     switch (pdu->uiType) {
     case ENUM_TYPE_REGIST_REQ:{
@@ -153,6 +162,14 @@ PDU *MyTcpSocket::handleMsg(PDU *pdu)
     }
     case ENUM_TYPE_DOWNLOAD_FILE_DATA_REQ:{
         respdu = m_pmh->handleDownloadFileData(this);
+        break;
+    }
+    case ENUM_TYPE_UPLOAD_MD5_CHECK_REQ:{
+        respdu = m_pmh->handleUploadMd5Check();
+        break;
+    }
+    case ENUM_TYPE_FILE_MD5_RECORD_REQ:{
+        m_pmh->handleFileMd5Record();
         break;
     }
     default:

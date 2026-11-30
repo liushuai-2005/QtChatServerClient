@@ -17,6 +17,7 @@ DEFINES += QT_DEPRECATED_WARNINGS
 
 SOURCES += \
     clienttask.cpp \
+    filehash.cpp \
     main.cpp \
     msghandler.cpp \
     mytcpserver.cpp \
@@ -26,12 +27,18 @@ SOURCES += \
     server.cpp
 
 HEADERS += \
+    captcha.h \
     clienttask.h \
+    dbpool.h \
+    filehash.h \
     msghandler.h \
     mytcpserver.h \
     mytcpsocket.h \
     operatedb.h \
+    pathguard.h \
+    pdepool.h \
     protocol.h \
+    secure.h \
     server.h
 
 FORMS += \

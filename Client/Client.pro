@@ -35,8 +35,10 @@ HEADERS += \
     friend.h \
     index.h \
     onlineuser.h \
+    pdepool.h \
     protocol.h \
     reshandler.h \
+    secure.h \
     sharefile.h \
     uploader.h
 

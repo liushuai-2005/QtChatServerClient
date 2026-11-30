@@ -27,7 +27,7 @@
       <widget class="QPushButton" name="allSelect_PB">
        <property name="font">
         <font>
-         <family>AcadEref</family>
+         <family>Microsoft YaHei</family>
          <pointsize>18</pointsize>
         </font>
        </property>
@@ -40,7 +40,7 @@
       <widget class="QPushButton" name="cancelAllSelect_PB">
        <property name="font">
         <font>
-         <family>AcadEref</family>
+         <family>Microsoft YaHei</family>
          <pointsize>18</pointsize>
         </font>
        </property>
@@ -66,7 +66,7 @@
       <widget class="QPushButton" name="ok_PB">
        <property name="font">
         <font>
-         <family>AcadEref</family>
+         <family>Microsoft YaHei</family>
          <pointsize>18</pointsize>
         </font>
        </property>

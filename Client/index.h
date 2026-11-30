@@ -18,7 +18,7 @@ public:
 
     ~Index();
     static Index& getInstance();
-    
+
     Friend* getFriend();
     File* getFile();
 

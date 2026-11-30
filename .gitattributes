@@ -1,0 +1,4 @@
+# 脚本与 SQL 在 Linux 上执行，必须保持 LF
+*.sh   text eol=lf
+*.sql  text eol=lf
+*.config text eol=lf

@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QDebug>
 #include <QDir>
+#include <QRegularExpression>
 
 Server::Server(QWidget *parent)
     : QWidget(parent)
@@ -30,7 +31,13 @@ void Server::loadConfig()
     if(file.open(QIODevice::ReadOnly)){
         QString strData = QString (file.readAll());
         qDebug() << "strData" << strData;
-        QStringList strList = strData.split("\r\n");
+        // 兼容 CRLF 与 LF：Windows 下文件是 \r\n，Linux/仓库检出后可能是 \n
+        QStringList strList = strData.split(QRegularExpression("[\r\n]+"), QString::SkipEmptyParts);
+        if(strList.size() < 3){
+            qDebug() << "配置文件格式错误，期望 3 行，实际" << strList.size();
+            file.close();
+            return;
+        }
         m_strIP = strList[0];
         m_usPort = strList[1].toUShort();
         m_strRootPath = strList[2];

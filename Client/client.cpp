@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QDebug>
 #include <QHostAddress>
+#include <QRegularExpression>
 #include <QMessageBox>
 
 Client::Client(QWidget *parent)
@@ -41,8 +42,13 @@ void Client::loadConfig()
     if(file.open(QIODevice::ReadOnly)){
         //file,readAll()将内容全读出，返回的是字节数组QByteArray,通过QString转成字符串
         QString strdata = QString (file.readAll());
-        //split切割字符串，QStringList用多少自动分配多少
-        QStringList strList = strdata.split("\r\n");
+        //split切割字符串，兼容 CRLF 与 LF（Windows 下是 \r\n，Linux 检出后可能是 \n）
+        QStringList strList = strdata.split(QRegularExpression("[\r\n]+"), QString::SkipEmptyParts);
+        if(strList.size() < 3){
+            qDebug() << "配置文件格式错误，期望 3 行，实际" << strList.size();
+            file.close();
+            return;
+        }
         m_strIP = strList[0];
         //toUShort()把字符串类型的数字转成无符号短整型数字
         m_usPort = strList[1].toUShort();

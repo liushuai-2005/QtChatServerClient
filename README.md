@@ -37,22 +37,3 @@ mingw32-make -f Makefile.qt -j4
 sudo apt install -y qtbase5-dev qtbase5-dev-tools libqt5sql5-mysql build-essential
 bash build_linux.sh
 ```
-
-## 运行前准备
-
-1. 安装 MySQL，创建数据库 `mydb2509` 及 `user_info`、`friend` 表。可直接导入建库脚本：
-
-```bash
-mysql -uroot -p < db/schema.sql
-```
-
-2. 按本地环境修改 `Server/operatedb.cpp` 中的 MySQL 连接参数。
-3. 旧库升级时需保证密码字段长度能存放 64 位哈希，并补 `salt` 列：
-
-```sql
-ALTER TABLE user_info
-  MODIFY COLUMN pwd varchar(64) NOT NULL,
-  ADD COLUMN salt varchar(64) NOT NULL DEFAULT '' AFTER pwd;
-```
-
-4. 先启动 `Server`，再启动 `Client`。服务端会在配置目录下自动创建 `filesys` 根目录。
